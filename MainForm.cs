@@ -588,7 +588,7 @@ namespace DoHConfigurator
             {
                 Text = "Выберите сервис и нажмите «Проверить соединение».\n\n"
                     + "Зелёный — сервис открывается через этот DNS.\n"
-                    + "Жёлтый — DNS отвечает, но обход не работает.\n"
+                    + "Жёлтый — DNS отвечает, но сервис не открылся.\n"
                     + "Красный — сервер недоступен.",
                 ForeColor = UiTheme.Muted,
                 AutoSize = false,
@@ -1389,7 +1389,7 @@ namespace DoHConfigurator
             try
             {
                 _lblMainStatus.ForeColor = UiTheme.Muted;
-                _lblMainStatus.Text = "Проверка стандартного списка и обходных DNS…";
+                _lblMainStatus.Text = "Проверка стандартного списка и дополнительных DNS…";
                 List<string> urls = SearchUrls();
                 string isp = await DohBypassCheck.LookupIspAsync(token);
                 int done = 0;
@@ -1469,8 +1469,8 @@ namespace DoHConfigurator
                 }
                 _lblMainStatus.ForeColor = found > 0 ? UiTheme.Ok : UiTheme.Warn;
                 _lblMainStatus.Text = found > 0
-                    ? "Из стандартных и обходных " + TargetTitle(target) + " открывают " + found + ". Рабочие добавлены в список."
-                    : "Ни стандартные, ни обходные DNS не открыли " + TargetTitle(target) + ".";
+                    ? "Из стандартных и дополнительных DNS " + TargetTitle(target) + " открывают " + found + ". Рабочие добавлены в список."
+                    : "Ни стандартные, ни дополнительные DNS не открыли " + TargetTitle(target) + ".";
             }
             catch (OperationCanceledException)
             {
@@ -1559,8 +1559,10 @@ namespace DoHConfigurator
                 string headline;
                 if (works)
                     headline = "Работает для " + shortName + "  ·  IP: " + check.Address;
+                else if (alive && check.Detail != null && check.Detail.StartsWith("Google", StringComparison.Ordinal))
+                    headline = check.Detail + "  ·  IP: " + check.Address;
                 else if (alive)
-                    headline = "DNS живой, но обход не работает  ·  IP: " + check.Address;
+                    headline = "DNS отвечает, сервис не открылся  ·  IP: " + check.Address;
                 else
                     headline = check != null ? check.Detail : "Нет ответа";
 
@@ -1705,9 +1707,9 @@ namespace DoHConfigurator
             if (!string.IsNullOrEmpty(check.TlsCipher))
                 lines.Add("• Шифр: " + check.TlsCipher);
             if (!string.IsNullOrEmpty(check.Region))
-                lines.Add("• Регион прокси: " + check.Region);
+                lines.Add("• Регион ответа: " + check.Region);
             if (check.BypassWorks && !string.IsNullOrEmpty(check.HttpStatus))
-                lines.Add("• Статус прокси: HTTPS 443 OK (" + check.HttpStatus + ") — доступ к " + title + " открыт");
+                lines.Add("• Статус HTTPS: 443 OK (" + check.HttpStatus + ") — " + title + " ответил");
             else if (!string.IsNullOrEmpty(check.Layer4))
                 lines.Add("• " + check.Layer4);
             return string.Join(Environment.NewLine, lines.ToArray());
@@ -2119,6 +2121,11 @@ namespace DoHConfigurator
                     _lblMainStatus.ForeColor = UiTheme.Ok;
                     _lblMainStatus.Text = previous + " Кэш DNS сброшен. Повторно " + TargetTitle(target) + " открывается.";
                 }
+                else if (check.Detail != null && check.Detail.StartsWith("Google", StringComparison.Ordinal))
+                {
+                    _lblMainStatus.ForeColor = UiTheme.Warn;
+                    _lblMainStatus.Text = previous + " Google не принял адрес этого DNS (" + check.Address + "). Выберите другой сервер.";
+                }
                 else
                 {
                     _lblMainStatus.ForeColor = UiTheme.Warn;
@@ -2165,7 +2172,7 @@ namespace DoHConfigurator
                     if (ips.Count == 0)
                         return "нет A-записи";
                     string joined = string.Join(", ", ips.ToArray());
-                    return sink ? joined + " (заглушка)" : joined;
+                    return sink ? joined + " (служебный адрес)" : joined;
                 });
                 Task finished = await Task.WhenAny(lookup, Task.Delay(3000, token));
                 token.ThrowIfCancellationRequested();

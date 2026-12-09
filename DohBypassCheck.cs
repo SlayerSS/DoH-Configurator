@@ -209,8 +209,8 @@ namespace DoHConfigurator
 
                 if (sinkhole)
                 {
-                    result.Layer2 = "Слой 2: Подмена";
-                    result.Detail = "DNS живой, обход не работает";
+                    result.Layer2 = "Слой 2: служебный адрес";
+                    result.Detail = "DNS отвечает, сервис не открылся";
                     return Finish(result, started);
                 }
 
@@ -230,10 +230,15 @@ namespace DoHConfigurator
                 {
                     result.Region = await ReadProxyRegionAsync(probeIp, domain, token).ConfigureAwait(false);
                     result.BypassWorks = true;
-                    result.Layer4 = "Слой 4: Прокси";
+                    result.Layer4 = "Слой 4: сайт ответил";
                     result.Detail = string.IsNullOrEmpty(result.Region)
-                        ? "обход работает"
-                        : "обход работает · " + result.Region;
+                        ? "сервис открывается"
+                        : "сервис открывается · " + result.Region;
+                }
+                else if (!string.IsNullOrEmpty(tls.Layer4) && tls.Layer4.IndexOf("Google не принял", StringComparison.Ordinal) >= 0)
+                {
+                    result.Layer4 = tls.Layer4;
+                    result.Detail = "Google не принял этот адрес";
                 }
                 else if (!string.IsNullOrEmpty(tls.Layer4))
                 {
@@ -516,7 +521,7 @@ namespace DoHConfigurator
                 Task connect = tcp.ConnectAsync(ip, 443);
                 if (!await WaitSocket(tcp, connect, timeoutMs, token).ConfigureAwait(false))
                 {
-                    probe.Fail = "Слой 3: ТСПУ (DROP)";
+                    probe.Fail = "Слой 3: нет ответа";
                     return probe;
                 }
 
@@ -527,11 +532,13 @@ namespace DoHConfigurator
                     probe.Cipher = FormatCipher(ssl);
                     probe.Cn = ReadCn(ssl.RemoteCertificate);
 
-                    string request = "GET / HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: DoHConfigurator/1.0\r\nConnection: close\r\n\r\n";
+                    string request = "GET / HTTP/1.1\r\nHost: " + host
+                        + "\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                        + "\r\nAccept: text/html\r\nConnection: close\r\n\r\n";
                     byte[] bytes = Encoding.ASCII.GetBytes(request);
                     await ssl.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
 
-                    var buffer = new byte[1024];
+                    var buffer = new byte[4096];
                     int read = await ReadSomeAsync(ssl, buffer, timeoutMs).ConfigureAwait(false);
                     if (read <= 0)
                     {
@@ -554,7 +561,7 @@ namespace DoHConfigurator
                     string low = head.ToLowerInvariant();
                     if (low.Contains("роскомнадзор") || low.Contains("доступ ограничен") || low.Contains("заблокирован"))
                     {
-                        probe.Layer4 = "Слой 4: РКН" + (code > 0 ? " (HTTP " + code + ")" : "");
+                        probe.Layer4 = "Слой 4: страница недоступна" + (code > 0 ? " (HTTP " + code + ")" : "");
                         return probe;
                     }
                     if (low.Contains("cloudflare") || low.Contains("cf-browser") || low.Contains("attention required"))
@@ -564,7 +571,12 @@ namespace DoHConfigurator
                     }
                     if (code == 451)
                     {
-                        probe.Layer4 = "Слой 4: Гео-блок (HTTP 451)";
+                        probe.Layer4 = "Слой 4: регион не принят (HTTP 451)";
+                        return probe;
+                    }
+                    if (IsGoogleSorry(low))
+                    {
+                        probe.Layer4 = "Слой 4: Google не принял адрес";
                         return probe;
                     }
                     if (code >= 200 && code < 400)
@@ -633,6 +645,17 @@ namespace DoHConfigurator
             }
         }
 
+        private static bool IsGoogleSorry(string head)
+        {
+            if (string.IsNullOrEmpty(head))
+                return false;
+            return head.Contains("/sorry/")
+                || head.Contains("sorry/index")
+                || head.Contains("unusual traffic")
+                || head.Contains("detected unusual traffic")
+                || head.Contains("our systems have detected");
+        }
+
         private static string ParseLoc(string text)
         {
             if (string.IsNullOrEmpty(text))
@@ -660,9 +683,9 @@ namespace DoHConfigurator
         {
             string text = ex.ToString().ToLowerInvariant();
             if (text.Contains("reset") || text.Contains("forcibly") || text.Contains("разор"))
-                return "Слой 3: ТСПУ (RST)";
+                return "Слой 3: соединение сброшено";
             if (ex is TimeoutException || text.Contains("timed out") || text.Contains("таймаут"))
-                return "Слой 3: ТСПУ (DROP)";
+                return "Слой 3: нет ответа";
             return "Слой 3: TLS сбой";
         }
 
