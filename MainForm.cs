@@ -231,6 +231,12 @@ namespace DoHConfigurator
         private string _lastTarget = "gemini.google.com";
         private string _systemAnswer = "";
         private readonly HashSet<string> _expanded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private int _resultsGeneration;
+        private readonly HashSet<string> _checkingHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, Panel> _hostSpinners = new Dictionary<string, Panel>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, Label> _hostLabels = new Dictionary<string, Label>(StringComparer.OrdinalIgnoreCase);
+        private System.Windows.Forms.Timer _spinTimer;
+        private int _spinAngle;
         private CheckBox _chkWindows;
         private Button _btnCopyWorking;
         private Button _btnCopyReport;
@@ -249,7 +255,6 @@ namespace DoHConfigurator
         private Label _lblHostsStep;
         private readonly List<ServiceItem> _services = new List<ServiceItem>();
         private readonly Dictionary<string, List<string>> _targetLists = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, List<string>> _targetBackups = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         private string _listKey;
         private Panel _results;
         private Label _lblCountAll;
@@ -448,7 +453,7 @@ namespace DoHConfigurator
                 await RequestRelay();
             };
             _btnClear = MakeSmallButton("Очистить", third, 16 + (third + 6) * 2, 228, false);
-            _btnClear.Click += (s, e) => ClearOrRestoreHosts();
+            _btnClear.Click += (s, e) => ClearHosts();
 
             hostsCard.Controls.Add(_hostList);
             hostsCard.Controls.Add(_txtNewHost);
@@ -645,7 +650,6 @@ namespace DoHConfigurator
         private void LoadStoredLists(AppState state)
         {
             DecodeMap(state.TargetHosts, _targetLists);
-            DecodeMap(state.TargetHostsBackup, _targetBackups);
             if (_targetLists.Count == 0 && state != null && !string.IsNullOrWhiteSpace(state.Hosts))
             {
                 var migrated = new List<string>();
@@ -658,19 +662,6 @@ namespace DoHConfigurator
                 }
                 if (migrated.Count > 0)
                     _targetLists["gemini.google.com"] = migrated;
-            }
-            if (_targetBackups.Count == 0 && state != null && !string.IsNullOrWhiteSpace(state.HostsBackup))
-            {
-                var backup = new List<string>();
-                string[] lines = state.HostsBackup.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-                foreach (string raw in lines)
-                {
-                    string url = AppConfig.ResolveDohUrl(raw);
-                    if (!string.IsNullOrEmpty(url))
-                        backup.Add(url);
-                }
-                if (backup.Count > 0)
-                    _targetBackups["gemini.google.com"] = backup;
             }
         }
 
@@ -816,7 +807,6 @@ namespace DoHConfigurator
 
             _services.Remove(item);
             _targetLists.Remove(host);
-            _targetBackups.Remove(host);
             if (string.Equals(_listKey, host, StringComparison.OrdinalIgnoreCase))
             {
                 _listKey = null;
@@ -1014,27 +1004,45 @@ namespace DoHConfigurator
                 return;
             _hostList.Controls.Clear();
             _hostList.AutoScrollPosition = Point.Empty;
+            _hostSpinners.Clear();
+            _hostLabels.Clear();
             int y = 0;
             int rowW = _hostList.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - 2;
             foreach (string url in _hosts.ToArray())
             {
                 string captured = url;
+                bool busy = _checkingHosts.Contains(captured);
                 var row = new Panel
                 {
                     Location = new Point(0, y),
                     Size = new Size(rowW, 32),
                     BackColor = Color.FromArgb(248, 250, 252)
                 };
+                var spin = new Panel
+                {
+                    Location = new Point(6, 7),
+                    Size = new Size(18, 18),
+                    BackColor = row.BackColor,
+                    Visible = busy
+                };
+                spin.Paint += (s, e) =>
+                {
+                    e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                    using (var pen = new Pen(UiTheme.Accent, 2f))
+                        e.Graphics.DrawArc(pen, 1, 1, 14, 14, _spinAngle, 100);
+                };
                 var label = new Label
                 {
                     Text = DisplayHost(captured),
                     AutoSize = false,
                     AutoEllipsis = true,
-                    Size = new Size(rowW - 48, 22),
-                    Location = new Point(8, 7),
+                    Size = new Size(rowW - (busy ? 70 : 48), 22),
+                    Location = new Point(busy ? 28 : 8, 7),
                     ForeColor = UiTheme.Text,
                     Font = UiTheme.BodyFont
                 };
+                _hostSpinners[captured] = spin;
+                _hostLabels[captured] = label;
                 var del = UiTheme.MakeSecondaryButton("✕", 30);
                 del.Height = 26;
                 del.ForeColor = UiTheme.Danger;
@@ -1046,12 +1054,75 @@ namespace DoHConfigurator
                     SaveHosts();
                     RebuildHostRows();
                 };
+                row.Controls.Add(spin);
                 row.Controls.Add(label);
                 row.Controls.Add(del);
                 _hostList.Controls.Add(row);
                 y += 34;
             }
             _hostList.AutoScrollMinSize = new Size(0, Math.Max(0, y));
+            if (_checkingHosts.Count > 0)
+                StartSpin();
+        }
+
+        private void SetHostChecking(string url, bool on)
+        {
+            if (string.IsNullOrEmpty(url))
+                return;
+            if (on)
+                _checkingHosts.Add(url);
+            else
+                _checkingHosts.Remove(url);
+
+            Panel spin;
+            Label label;
+            if (_hostSpinners.TryGetValue(url, out spin) && _hostLabels.TryGetValue(url, out label) && !spin.IsDisposed)
+            {
+                spin.Visible = on;
+                int rowW = spin.Parent != null ? spin.Parent.Width : label.Width + 48;
+                label.Location = new Point(on ? 28 : 8, 7);
+                label.Size = new Size(Math.Max(40, rowW - (on ? 70 : 48)), 22);
+            }
+
+            if (on)
+                StartSpin();
+            else if (_checkingHosts.Count == 0)
+                StopSpin();
+        }
+
+        private void ClearCheckingMarks()
+        {
+            string[] urls = new string[_checkingHosts.Count];
+            _checkingHosts.CopyTo(urls);
+            foreach (string url in urls)
+                SetHostChecking(url, false);
+        }
+
+        private void StartSpin()
+        {
+            if (_spinTimer == null)
+            {
+                _spinTimer = new System.Windows.Forms.Timer();
+                _spinTimer.Interval = 40;
+                _spinTimer.Tick += (s, e) =>
+                {
+                    _spinAngle = (_spinAngle + 24) % 360;
+                    foreach (Panel spin in _hostSpinners.Values)
+                    {
+                        if (spin.Visible && !spin.IsDisposed)
+                            spin.Invalidate();
+                    }
+                };
+            }
+            if (!_spinTimer.Enabled)
+                _spinTimer.Start();
+        }
+
+        private void StopSpin()
+        {
+            if (_spinTimer != null)
+                _spinTimer.Stop();
+            _spinAngle = 0;
         }
 
         private static string DisplayHost(string url)
@@ -1113,38 +1184,19 @@ namespace DoHConfigurator
             state.Hosts = string.Join("\n", _hosts.ToArray());
             state.HostsBackup = null;
             state.TargetHosts = EncodeMap(_targetLists);
-            state.TargetHostsBackup = EncodeMap(_targetBackups);
+            state.TargetHostsBackup = null;
             state.CustomServices = string.Join("\n", custom.ToArray());
             state.Save();
         }
 
-        private void ClearOrRestoreHosts()
+        private void ClearHosts()
         {
             string key = string.IsNullOrEmpty(_listKey) ? "gemini.google.com" : _listKey;
-            List<string> backup;
-            if (_targetBackups.TryGetValue(key, out backup) && backup != null && backup.Count > 0)
-            {
-                _hosts.Clear();
-                foreach (string raw in backup)
-                {
-                    string url = AppConfig.ResolveDohUrl(raw);
-                    if (!string.IsNullOrEmpty(url) && !ContainsHost(url))
-                        _hosts.Add(url);
-                }
-                _targetBackups.Remove(key);
-                SaveHosts();
-                RebuildHostRows();
-                UpdateClearButton();
-                _lblMainStatus.ForeColor = UiTheme.Ok;
-                _lblMainStatus.Text = "Список для " + TargetTitle(key) + " возвращён: " + _hosts.Count + " серверов.";
-                return;
-            }
-
             if (_hosts.Count == 0)
                 return;
 
             DialogResult confirm = MessageBox.Show(this,
-                "Убрать серверы из списка для " + TargetTitle(key) + " (" + _hosts.Count + ")?\n\nСписок сохранится. Кнопка «Вернуть» восстановит его.",
+                "Убрать серверы из списка для " + TargetTitle(key) + " (" + _hosts.Count + ")?",
                 "DoH Configurator",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning);
@@ -1152,28 +1204,21 @@ namespace DoHConfigurator
                 return;
 
             int count = _hosts.Count;
-            _targetBackups[key] = new List<string>(_hosts);
             _hosts.Clear();
             SaveHosts();
             RebuildHostRows();
             UpdateClearButton();
             _lblMainStatus.ForeColor = UiTheme.Warn;
-            _lblMainStatus.Text = "Список для " + TargetTitle(key) + " очищен. «Вернуть» восстановит " + count + " серверов.";
+            _lblMainStatus.Text = "Список для " + TargetTitle(key) + " очищен: " + count + " серверов.";
         }
 
         private void UpdateClearButton()
         {
             if (_btnClear == null)
                 return;
-            string key = string.IsNullOrEmpty(_listKey) ? "" : _listKey;
-            List<string> backup;
-            bool canRestore = !string.IsNullOrEmpty(key)
-                && _targetBackups.TryGetValue(key, out backup)
-                && backup != null
-                && backup.Count > 0;
-            _btnClear.Text = canRestore ? "Вернуть" : "Очистить";
-            _btnClear.ForeColor = canRestore ? UiTheme.AccentDark : UiTheme.Danger;
-            _btnClear.Enabled = canRestore || _hosts.Count > 0;
+            _btnClear.Text = "Очистить";
+            _btnClear.ForeColor = UiTheme.Danger;
+            _btnClear.Enabled = _hosts.Count > 0;
         }
 
         private static string ReadSystemDns()
@@ -1244,6 +1289,7 @@ namespace DoHConfigurator
                 _workCancel.Dispose();
                 _workCancel = null;
             }
+            ClearCheckingMarks();
             SetBusy(false);
         }
 
@@ -1297,20 +1343,22 @@ namespace DoHConfigurator
             try
             {
                 _lblMainStatus.ForeColor = UiTheme.Muted;
-                _lblMainStatus.Text = "Определение оператора и системного DNS…";
-                string isp = await DohBypassCheck.LookupIspAsync(token);
+                _lblMainStatus.Text = "Проверка системного DNS…";
                 _systemAnswer = await LookupSystemAnswer(target, token);
+                ClearLiveResults(target);
+                int generation = _resultsGeneration;
                 int done = 0;
                 var gate = new SemaphoreSlim(4);
                 foreach (ServerRow row in rows)
                 {
                     await gate.WaitAsync(token);
                     ServerRow current = row;
+                    SetHostChecking(current.Url, true);
                     tasks.Add(Task.Run(async delegate
                     {
                         try
                         {
-                            current.Check = await DohBypassCheck.CheckAsync(current.Url, target, isp, 10000, token);
+                            current.Check = await DohBypassCheck.CheckAsync(current.Url, target, "", 10000, token);
                         }
                         catch (OperationCanceledException)
                         {
@@ -1321,7 +1369,6 @@ namespace DoHConfigurator
                             current.Check = new BypassCheckResult
                             {
                                 Domain = target,
-                                Isp = isp,
                                 Detail = ex.Message,
                                 Address = ""
                             };
@@ -1333,7 +1380,12 @@ namespace DoHConfigurator
                             {
                                 BeginInvoke((Action)delegate
                                 {
-                                    if (IsDisposed || token.IsCancellationRequested)
+                                    if (!IsDisposed)
+                                        SetHostChecking(current.Url, false);
+                                    if (IsDisposed || generation != _resultsGeneration)
+                                        return;
+                                    PublishRows(rows, target, false);
+                                    if (token.IsCancellationRequested || n >= rows.Count)
                                         return;
                                     _lblMainStatus.ForeColor = UiTheme.Muted;
                                     _lblMainStatus.Text = "Проверка " + n + " из " + rows.Count + ": " + current.Title;
@@ -1408,8 +1460,9 @@ namespace DoHConfigurator
             {
                 _lblMainStatus.ForeColor = UiTheme.Muted;
                 _lblMainStatus.Text = "Проверка стандартного списка и дополнительных DNS…";
+                ClearLiveResults(target);
+                int generation = _resultsGeneration;
                 List<string> urls = SearchUrls();
-                string isp = await DohBypassCheck.LookupIspAsync(token);
                 int done = 0;
                 found = 0;
                 total = urls.Count;
@@ -1419,13 +1472,14 @@ namespace DoHConfigurator
                 {
                     await gate.WaitAsync(token);
                     string current = url;
+                    SetHostChecking(current, true);
                     tasks.Add(Task.Run(async delegate
                     {
                         BypassCheckResult check = null;
                         bool cancelled = false;
                         try
                         {
-                            check = await DohBypassCheck.CheckAsync(current, target, isp, 6000, token);
+                            check = await DohBypassCheck.CheckAsync(current, target, "", 6000, token);
                         }
                         catch (OperationCanceledException)
                         {
@@ -1436,7 +1490,6 @@ namespace DoHConfigurator
                             check = new BypassCheckResult
                             {
                                 Domain = target,
-                                Isp = isp,
                                 Detail = ex.Message,
                                 Address = ""
                             };
@@ -1444,6 +1497,18 @@ namespace DoHConfigurator
                         finally
                         {
                             gate.Release();
+                            try
+                            {
+                                BeginInvoke((Action)delegate
+                                {
+                                    if (!IsDisposed)
+                                        SetHostChecking(current, false);
+                                });
+                            }
+                            catch
+                            {
+                                // window is closing
+                            }
                         }
 
                         if (cancelled || check == null)
@@ -1460,18 +1525,32 @@ namespace DoHConfigurator
                             Url = current,
                             Check = check
                         };
+                        List<ServerRow> snapshot;
                         lock (rowsGate)
-                            rows.Add(row);
-                        string title = row.Title;
-                        BeginInvoke((Action)delegate
                         {
-                            if (IsDisposed || token.IsCancellationRequested)
-                                return;
-                            if (works)
-                                AppendHost(current);
-                            _lblMainStatus.ForeColor = UiTheme.Muted;
-                            _lblMainStatus.Text = "Поиск " + n + " из " + total + ": " + title + " · рабочих " + f;
-                        });
+                            rows.Add(row);
+                            snapshot = new List<ServerRow>(rows);
+                        }
+                        string title = row.Title;
+                        try
+                        {
+                            BeginInvoke((Action)delegate
+                            {
+                                if (IsDisposed || generation != _resultsGeneration)
+                                    return;
+                                if (works)
+                                    AppendHost(current);
+                                PublishRows(snapshot, target, false);
+                                if (token.IsCancellationRequested || n >= total)
+                                    return;
+                                _lblMainStatus.ForeColor = UiTheme.Muted;
+                                _lblMainStatus.Text = "Поиск " + n + " из " + total + ": " + title + " · рабочих " + f;
+                            });
+                        }
+                        catch
+                        {
+                            // window is closing
+                        }
                     }));
                 }
 
@@ -1522,7 +1601,27 @@ namespace DoHConfigurator
             return ready;
         }
 
+        private void ClearLiveResults(string target)
+        {
+            _resultsGeneration++;
+            _expanded.Clear();
+            _lastRows = new List<ServerRow>();
+            _lastTarget = target;
+            _results.Controls.Clear();
+            _lblCountAll.Text = "Всего: 0";
+            _lblCountOk.Text = "Успешно: 0";
+            _lblCountBad.Text = "Ошибок: 0";
+            _btnCopyWorking.Enabled = false;
+            _btnCopyReport.Enabled = false;
+            _btnApplyBest.Enabled = false;
+        }
+
         private void PublishRows(List<ServerRow> rows, string target)
+        {
+            PublishRows(rows, target, true);
+        }
+
+        private void PublishRows(List<ServerRow> rows, string target, bool final)
         {
             var ready = new List<ServerRow>();
             foreach (ServerRow row in rows)
@@ -1541,19 +1640,28 @@ namespace DoHConfigurator
                 int msB = b.Check != null ? b.Check.ElapsedMs : int.MaxValue;
                 return msA.CompareTo(msB);
             });
-            _expanded.Clear();
+            if (final)
+                _resultsGeneration++;
             _lastRows = ready;
             _lastTarget = target;
-            foreach (ServerRow row in ready)
+            if (final)
             {
-                if (row.Check != null && row.Check.BypassWorks)
-                    AppendHost(row.Url);
+                foreach (ServerRow row in ready)
+                {
+                    if (row.Check != null && row.Check.BypassWorks)
+                        AppendHost(row.Url);
+                }
             }
             if (ready.Count > 0)
-                RenderResults(ready, target);
+                RenderResults(ready, target, final);
         }
 
         private void RenderResults(List<ServerRow> rows, string target)
+        {
+            RenderResults(rows, target, !IsWorking());
+        }
+
+        private void RenderResults(List<ServerRow> rows, string target, bool writeStatus)
         {
             Point scroll = _results.AutoScrollPosition;
             _results.SuspendLayout();
@@ -1637,35 +1745,38 @@ namespace DoHConfigurator
                 card.Controls.Add(title);
                 card.Controls.Add(ms);
                 card.Controls.Add(status);
+                Label detailsLabel = null;
                 if (open)
                 {
-                    card.Controls.Add(new Label
+                    detailsLabel = new Label
                     {
                         Text = details,
                         ForeColor = UiTheme.Text,
                         Font = UiTheme.SmallFont,
                         AutoSize = false,
                         Size = new Size(cardW - 36, detailsHeight),
-                        Location = new Point(18, 58)
-                    });
+                        Location = new Point(18, 58),
+                        Cursor = Cursors.Hand
+                    };
+                    card.Controls.Add(detailsLabel);
                 }
 
-                int bx = 18;
                 string toggleUrl = url;
-                var toggle = MakeSmallButton(open ? "▲ Свернуть" : "▼ Подробнее", 120, bx, buttonY, false);
-                toggle.Height = 30;
-                toggle.Click += (s, e) =>
-                {
-                    if (_expanded.Contains(toggleUrl))
-                        _expanded.Remove(toggleUrl);
-                    else
-                        _expanded.Add(toggleUrl);
-                    RenderResults(_lastRows, _lastTarget);
-                };
-                card.Controls.Add(toggle);
-                bx += 128;
+                EventHandler toggle = (s, e) => ToggleResult(toggleUrl);
+                card.Cursor = Cursors.Hand;
+                card.Click += toggle;
+                bar.Cursor = Cursors.Hand;
+                bar.Click += toggle;
+                title.Cursor = Cursors.Hand;
+                title.Click += toggle;
+                ms.Cursor = Cursors.Hand;
+                ms.Click += toggle;
+                status.Cursor = Cursors.Hand;
+                status.Click += toggle;
+                if (detailsLabel != null)
+                    detailsLabel.Click += toggle;
 
-                var copy = MakeSmallButton("Копировать URL", 140, bx, buttonY, false);
+                var copy = MakeSmallButton("Копировать URL", 140, 18, buttonY, false);
                 copy.Height = 30;
                 copy.Click += (s, e) => CopyUrl(url);
                 card.Controls.Add(copy);
@@ -1695,10 +1806,21 @@ namespace DoHConfigurator
             _btnCopyWorking.Enabled = ok > 0;
             _btnCopyReport.Enabled = rows.Count > 0;
             _btnApplyBest.Enabled = ok > 0;
+            if (!writeStatus)
+                return;
             _lblMainStatus.ForeColor = ok > 0 ? UiTheme.Ok : UiTheme.Warn;
             _lblMainStatus.Text = ok > 0
                 ? "Системный DNS отвечает: " + _systemAnswer + ". Рабочих серверов: " + ok + " — «Применить лучший» выберет самый быстрый."
                 : "Системный DNS отвечает: " + _systemAnswer + ". Ни один сервер не открыл " + shortName + ".";
+        }
+
+        private void ToggleResult(string url)
+        {
+            if (_expanded.Contains(url))
+                _expanded.Remove(url);
+            else
+                _expanded.Add(url);
+            RenderResults(_lastRows, _lastTarget);
         }
 
         private static string BuildDetails(BypassCheckResult check, string title, string target)
@@ -1708,7 +1830,6 @@ namespace DoHConfigurator
 
             var lines = new List<string>();
             lines.Add("• Режим проверки: " + title);
-            lines.Add("• Оператор сети: " + (string.IsNullOrEmpty(check.Isp) ? "не определён" : check.Isp));
             lines.Add("• Проверяемый адрес: " + target);
             lines.Add("• IP DNS-сервера: " + (string.IsNullOrEmpty(check.ServerIp) ? "нет" : check.ServerIp));
             lines.Add("• Выданный IP (" + title + "): " + (string.IsNullOrEmpty(check.Address) ? "нет" : check.Address));
