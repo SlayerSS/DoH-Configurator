@@ -1895,19 +1895,57 @@ namespace DoHConfigurator
             state.PendingDoh = doh;
             state.PendingBrowsers = string.Join(",", selected.Select(b => b.Kind.ToString()).ToArray());
             state.PendingWindows = _chkWindows != null && _chkWindows.Checked ? "1" : "0";
+            state.LastResult = null;
+            state.LastResultOk = null;
             state.Save();
 
-            if (Elevation.TryRestartElevated())
+            _lblMainStatus.ForeColor = UiTheme.Muted;
+            _lblMainStatus.Text = "Подтвердите права администратора. Это окно останется открытым.";
+            _lblMainStatus.Refresh();
+
+            try
             {
-                Close();
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = Application.ExecutablePath,
+                    Arguments = "--elevated-pending",
+                    UseShellExecute = true,
+                    Verb = "runas"
+                });
+            }
+            catch
+            {
+                state.ClearPending();
+                MessageBox.Show(this,
+                    "Для записи политик нужны права администратора.",
+                    "DoH Configurator",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
                 return false;
             }
 
-            MessageBox.Show(this,
-                "Для записи политик нужны права администратора.",
-                "DoH Configurator",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Warning);
+            var started = DateTime.UtcNow;
+            while ((DateTime.UtcNow - started).TotalSeconds < 120)
+            {
+                AppState done = AppState.Load();
+                if (string.IsNullOrEmpty(done.PendingAction) && !string.IsNullOrEmpty(done.LastResult))
+                {
+                    _lblMainStatus.ForeColor = done.LastResultOk == "1" ? UiTheme.Ok : UiTheme.Warn;
+                    _lblMainStatus.Text = done.LastResult;
+                    RefreshBrowsers();
+                    if (done.LastResultOk == "1")
+                    {
+                        FlushDnsCache();
+                        if (string.Equals(action, "apply", StringComparison.OrdinalIgnoreCase))
+                            VerifyApplied(doh);
+                    }
+                    return false;
+                }
+                System.Threading.Thread.Sleep(250);
+            }
+
+            _lblMainStatus.ForeColor = UiTheme.Warn;
+            _lblMainStatus.Text = "Запись DNS не завершилась. Списки на экране сохранены.";
             return false;
         }
 

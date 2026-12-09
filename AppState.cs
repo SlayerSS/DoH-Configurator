@@ -56,6 +56,8 @@ namespace DoHConfigurator
         public string TargetHostsBackup { get; set; }
         public string CustomServices { get; set; }
         public string PendingWindows { get; set; }
+        public string LastResult { get; set; }
+        public string LastResultOk { get; set; }
         public string WindowsDnsBackup { get; set; }
         public string WindowsDohIp { get; set; }
 
@@ -78,7 +80,9 @@ namespace DoHConfigurator
                     return new AppState();
 
                 string json = File.ReadAllText(FilePath);
-                var data = new JavaScriptSerializer().Deserialize<AppState>(json);
+                var serializer = new JavaScriptSerializer();
+                serializer.MaxJsonLength = int.MaxValue;
+                var data = serializer.Deserialize<AppState>(json);
                 return data ?? new AppState();
             }
             catch
@@ -95,7 +99,9 @@ namespace DoHConfigurator
                 if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                     Directory.CreateDirectory(dir);
 
-                File.WriteAllText(FilePath, new JavaScriptSerializer().Serialize(this));
+                var serializer = new JavaScriptSerializer();
+                serializer.MaxJsonLength = int.MaxValue;
+                File.WriteAllText(FilePath, serializer.Serialize(this));
             }
             catch
             {
