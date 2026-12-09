@@ -588,7 +588,7 @@ namespace DoHConfigurator
             {
                 Text = "Выберите сервис и нажмите «Проверить соединение».\n\n"
                     + "Зелёный — сервис открывается через этот DNS.\n"
-                    + "Жёлтый — DNS отвечает, но сервис не открылся.\n"
+                    + "Жёлтый — DNS отвечает, но обход не работает.\n"
                     + "Красный — сервер недоступен.",
                 ForeColor = UiTheme.Muted,
                 AutoSize = false,
@@ -634,7 +634,7 @@ namespace DoHConfigurator
                     continue;
                 string title = parts[0].Trim();
                 string host = NormalizeHost(parts[1]);
-                if (string.IsNullOrEmpty(host) || FindService(host) != null)
+                if (string.IsNullOrEmpty(host) || FindService(host) != null || IsRemovedService(host))
                     continue;
                 if (string.IsNullOrEmpty(title))
                     title = host;
@@ -736,6 +736,16 @@ namespace DoHConfigurator
             return raw.Trim().TrimEnd('.');
         }
 
+        private static bool IsRemovedService(string host)
+        {
+            host = (host ?? "").ToLowerInvariant();
+            return host.IndexOf("instagram", StringComparison.Ordinal) >= 0
+                || host.IndexOf("facebook", StringComparison.Ordinal) >= 0
+                || host.IndexOf("discord", StringComparison.Ordinal) >= 0
+                || host.IndexOf("youtube", StringComparison.Ordinal) >= 0
+                || host.IndexOf("youtu.be", StringComparison.Ordinal) >= 0;
+        }
+
         private void AddCustomService()
         {
             if (IsWorking())
@@ -751,6 +761,14 @@ namespace DoHConfigurator
             {
                 _lblMainStatus.ForeColor = UiTheme.Danger;
                 _lblMainStatus.Text = "Введите домен сервиса, например chat.example.com.";
+                return;
+            }
+            if (IsRemovedService(host))
+            {
+                _txtServiceName.Text = "";
+                _txtServiceHost.Text = "";
+                _lblMainStatus.ForeColor = UiTheme.Warn;
+                _lblMainStatus.Text = "Этот сервис в список не добавляется.";
                 return;
             }
             if (title.Length == 0)
@@ -1562,7 +1580,7 @@ namespace DoHConfigurator
                 else if (alive && check.Detail != null && check.Detail.StartsWith("Google", StringComparison.Ordinal))
                     headline = check.Detail + "  ·  IP: " + check.Address;
                 else if (alive)
-                    headline = "DNS отвечает, сервис не открылся  ·  IP: " + check.Address;
+                    headline = "DNS живой, но обход не работает  ·  IP: " + check.Address;
                 else
                     headline = check != null ? check.Detail : "Нет ответа";
 
@@ -1707,9 +1725,9 @@ namespace DoHConfigurator
             if (!string.IsNullOrEmpty(check.TlsCipher))
                 lines.Add("• Шифр: " + check.TlsCipher);
             if (!string.IsNullOrEmpty(check.Region))
-                lines.Add("• Регион ответа: " + check.Region);
+                lines.Add("• Регион прокси: " + check.Region);
             if (check.BypassWorks && !string.IsNullOrEmpty(check.HttpStatus))
-                lines.Add("• Статус HTTPS: 443 OK (" + check.HttpStatus + ") — " + title + " ответил");
+                lines.Add("• Статус прокси: HTTPS 443 OK (" + check.HttpStatus + ") — доступ к " + title + " открыт");
             else if (!string.IsNullOrEmpty(check.Layer4))
                 lines.Add("• " + check.Layer4);
             return string.Join(Environment.NewLine, lines.ToArray());
@@ -2124,7 +2142,7 @@ namespace DoHConfigurator
                 else if (check.Detail != null && check.Detail.StartsWith("Google", StringComparison.Ordinal))
                 {
                     _lblMainStatus.ForeColor = UiTheme.Warn;
-                    _lblMainStatus.Text = previous + " Google не принял адрес этого DNS (" + check.Address + "). Выберите другой сервер.";
+                    _lblMainStatus.Text = previous + " Google блокирует IP этого DNS (" + check.Address + "). Выберите другой сервер.";
                 }
                 else
                 {
@@ -2172,7 +2190,7 @@ namespace DoHConfigurator
                     if (ips.Count == 0)
                         return "нет A-записи";
                     string joined = string.Join(", ", ips.ToArray());
-                    return sink ? joined + " (служебный адрес)" : joined;
+                    return sink ? joined + " (заглушка)" : joined;
                 });
                 Task finished = await Task.WhenAny(lookup, Task.Delay(3000, token));
                 token.ThrowIfCancellationRequested();

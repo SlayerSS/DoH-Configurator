@@ -61,10 +61,7 @@ namespace DoHConfigurator
             new[] { "DeepSeek", "chat.deepseek.com" },
             new[] { "Mistral", "chat.mistral.ai" },
             new[] { "Midjourney", "www.midjourney.com" },
-            new[] { "Suno", "suno.com" },
-            new[] { "Discord", "discord.com" },
-            new[] { "YouTube", "youtube.com" },
-            new[] { "Instagram", "instagram.com" }
+            new[] { "Suno", "suno.com" }
         };
 
         public static string[] HostsFor(string domain)
@@ -101,39 +98,6 @@ namespace DoHConfigurator
                     "https://eu.geohide.ru/dns-query",
                     "https://dns.dagami.ru/dns-query",
                     "https://dns.dns-ai.ru/dns-query"
-                };
-            }
-            if (host.IndexOf("discord", StringComparison.Ordinal) >= 0)
-            {
-                return new[]
-                {
-                    "https://dns.comss.one/dns-query",
-                    "https://us.geohide.ru/dns-query",
-                    "https://dns.malw.link/dns-query",
-                    "https://sync.bezmezhau.com/dns-query",
-                    "https://xbox-dns.ru/dns-query"
-                };
-            }
-            if (host.IndexOf("youtube", StringComparison.Ordinal) >= 0 || host.IndexOf("youtu.be", StringComparison.Ordinal) >= 0)
-            {
-                return new[]
-                {
-                    "https://dns.comss.one/dns-query",
-                    "https://dns.geohide.ru:444/dns-query",
-                    "https://geohide.ru/dns-query",
-                    "https://dns.magicdns.ru/dns-query",
-                    "https://luma.dagami.ru/dns-query"
-                };
-            }
-            if (host.IndexOf("instagram", StringComparison.Ordinal) >= 0)
-            {
-                return new[]
-                {
-                    "https://dns.comss.one/dns-query",
-                    "https://us.geohide.ru/dns-query",
-                    "https://dns.astracat.ru/dns-query",
-                    "https://dns.bezmezhau.com/dns-query",
-                    "https://cf.dns-ai.ru/dns-query"
                 };
             }
             if (host.IndexOf("claude", StringComparison.Ordinal) >= 0)
