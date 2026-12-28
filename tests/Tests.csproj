@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+<PropertyGroup><TargetFramework>net8.0</TargetFramework><OutputType>Exe</OutputType></PropertyGroup>
+<ItemGroup><Compile Remove="UiSmoke.cs" /><Compile Include="../Scan.cs;../Wire.cs;../RelayService.cs;../Catalog.cs;../AppConfig.cs;../DohBypassCheck.cs" /></ItemGroup>
+</Project>

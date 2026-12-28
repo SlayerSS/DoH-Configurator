@@ -35,9 +35,10 @@ namespace DoHConfigurator
 
         private static HttpClient CreateClient()
         {
-            var client = new HttpClient();
+            var client = new HttpClient(new HttpClientHandler {AllowAutoRedirect=false,UseCookies=false});
+            client.MaxResponseContentBufferSize=262144;
             client.Timeout = TimeSpan.FromSeconds(12);
-            client.DefaultRequestHeaders.UserAgent.ParseAdd("DoHConfigurator/1.0");
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("DoHConfigurator/2.0");
             return client;
         }
 

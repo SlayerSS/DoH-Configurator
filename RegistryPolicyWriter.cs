@@ -18,7 +18,7 @@ namespace DoHConfigurator
 
         public static List<PolicyApplyResult> Apply(IEnumerable<DetectedBrowser> browsers, string dohTemplate)
         {
-            if (string.IsNullOrWhiteSpace(dohTemplate))
+            if (!Wire.Endpoint(dohTemplate))
                 throw new ArgumentException("Не указан DoH-сервер.", "dohTemplate");
 
             dohTemplate = dohTemplate.Trim();
@@ -39,8 +39,10 @@ namespace DoHConfigurator
 
                 try
                 {
-                    WritePolicy(browser.PolicyRegistryPath, dohTemplate);
-                    WritePolicy(ToWow6432Path(browser.PolicyRegistryPath), dohTemplate);
+                    string path=browser.PolicyRegistryPath;
+                    Backup(path,dohTemplate);
+                    try { WritePolicy(path,dohTemplate); }
+                    catch { Restore(path); throw; }
 
                     results.Add(new PolicyApplyResult
                     {
@@ -91,14 +93,13 @@ namespace DoHConfigurator
 
                 try
                 {
-                    DeletePolicyValues(browser.PolicyRegistryPath);
-                    DeletePolicyValues(ToWow6432Path(browser.PolicyRegistryPath));
+                    Restore(browser.PolicyRegistryPath);
 
                     results.Add(new PolicyApplyResult
                     {
                         BrowserName = browser.DisplayName,
                         Success = true,
-                        Message = "Политики DoH удалены."
+                        Message = "Прежние политики возвращены."
                     });
                 }
                 catch (UnauthorizedAccessException)
@@ -144,13 +145,51 @@ namespace DoHConfigurator
             }
         }
 
-        private static string ToWow6432Path(string relativePath)
+        private const string Store=@"SOFTWARE\SlayerNSK\DoHConfigurator\Policies\";
+        private static void Backup(string path,string url)
         {
-            // SOFTWARE\Policies\... -> SOFTWARE\WOW6432Node\Policies\...
-            const string prefix = @"SOFTWARE\";
-            if (relativePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                return prefix + @"WOW6432Node\" + relativePath.Substring(prefix.Length);
-            return @"SOFTWARE\WOW6432Node\" + relativePath;
+            using(var saved=Registry.LocalMachine.CreateSubKey(Store+path,true))
+            using(var key=Registry.LocalMachine.OpenSubKey(path))
+            {
+                if(saved.GetValue("Applied")!=null) throw new InvalidOperationException("Сначала восстановите прежнюю политику.");
+                foreach(string name in new[]{ModeValueName,TemplatesValueName})
+                {
+                    saved.DeleteValue(name,false);
+                    if(key==null || key.GetValue(name)==null) continue;
+                    if(key.GetValueKind(name)!=RegistryValueKind.String) throw new InvalidOperationException("Неизвестный тип политики");
+                    saved.SetValue(name,key.GetValue(name));
+                }
+                saved.SetValue("Applied",url);
+                saved.Flush();
+            }
+        }
+
+        private static void Restore(string path)
+        {
+            using(var saved=Registry.LocalMachine.OpenSubKey(Store+path,true))
+            {
+                if(saved==null || saved.GetValue("Applied")==null)
+                    throw new InvalidOperationException("Копии нет. Чужие политики оставлены без изменений.");
+                using(var key=Registry.LocalMachine.CreateSubKey(path,true))
+                {
+                    foreach(string name in new[]{TemplatesValueName,ModeValueName})
+                    {
+                        object current=key.GetValue(name);
+                        object expected=name==ModeValueName ? AppConfig.DnsOverHttpsMode : saved.GetValue("Applied");
+                        if(!object.Equals(current,expected) && !object.Equals(current,saved.GetValue(name)))
+                            throw new InvalidOperationException("Политика изменена извне. Копия сохранена.");
+                    }
+                    foreach(string name in new[]{TemplatesValueName,ModeValueName})
+                    {
+                        object value=saved.GetValue(name);
+                        if(value==null) key.DeleteValue(name,false);
+                        else key.SetValue(name,value);
+                        if(!object.Equals(value,key.GetValue(name))) throw new InvalidOperationException("Сбой восстановления");
+                    }
+                    key.Flush();
+                }
+            }
+            Registry.LocalMachine.DeleteSubKey(Store+path);
         }
 
         private static void WritePolicy(string relativePath, string dohTemplate)
@@ -165,29 +204,5 @@ namespace DoHConfigurator
             }
         }
 
-        private static void DeletePolicyValues(string relativePath)
-        {
-            using (RegistryKey key = Registry.LocalMachine.OpenSubKey(relativePath, true))
-            {
-                if (key == null)
-                    return;
-
-                TryDeleteValue(key, ModeValueName);
-                TryDeleteValue(key, TemplatesValueName);
-            }
-        }
-
-        private static void TryDeleteValue(RegistryKey key, string name)
-        {
-            try
-            {
-                if (key.GetValue(name) != null)
-                    key.DeleteValue(name, false);
-            }
-            catch
-            {
-                // ignore missing values
-            }
-        }
     }
 }

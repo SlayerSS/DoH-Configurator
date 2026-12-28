@@ -29,7 +29,8 @@
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|AnyCPU' ">
     <PlatformTarget>AnyCPU</PlatformTarget>
     <Prefer32Bit>false</Prefer32Bit>
-    <DebugType>pdbonly</DebugType>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
     <Optimize>true</Optimize>
     <OutputPath>bin\Release\</OutputPath>
     <DefineConstants>TRACE</DefineConstants>
@@ -47,6 +48,11 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <Compile Include="Theme.cs" />
+    <Compile Include="Scan.cs" />
+    <Compile Include="Actions.cs" />
+    <Compile Include="Screen.cs" />
+    <Compile Include="Options.cs" />
     <Compile Include="MainForm.cs">
       <SubType>Form</SubType>
     </Compile>
@@ -56,12 +62,24 @@
     <Compile Include="AppState.cs" />
     <Compile Include="RelayService.cs" />
     <Compile Include="DohBypassCheck.cs" />
+    <Compile Include="Catalog.cs" />
+    <Compile Include="Manual.cs" />
+    <Compile Include="Wire.cs" />
     <Compile Include="WindowsDns.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
   </ItemGroup>
   <ItemGroup>
+    <EmbeddedResource Include="Network.ps1"><LogicalName>Network.ps1</LogicalName></EmbeddedResource>
     <None Include="app.manifest" />
     <Content Include="app.ico" />
+  </ItemGroup>
+  <PropertyGroup Condition="'$(UiSmoke)'=='true'">
+    <StartupObject>DoHConfigurator.MainForm</StartupObject>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>UiSmoke</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(UiSmoke)'=='true'">
+    <Compile Include="tests\UiSmoke.cs" />
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
 </Project>

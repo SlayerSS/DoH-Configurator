@@ -10,9 +10,10 @@ namespace DoHConfigurator
         [STAThread]
         private static void Main(string[] args)
         {
+            System.Net.ServicePointManager.DefaultConnectionLimit=16;
             if (HasElevatedArg(args))
             {
-                ElevatedWork.Run();
+                try { ElevatedWork.Run(); } catch(Exception ex) { ShowFatal(ex); }
                 return;
             }
 
@@ -70,6 +71,8 @@ namespace DoHConfigurator
         {
             AppState state = AppState.Load();
             string action = state.PendingAction ?? "";
+            bool manual=action=="manual";
+            string ip=manual ? state.PendingIp : null;
             string doh = state.PendingDoh ?? "";
             bool windows = state.PendingWindows == "1";
             var kinds = new HashSet<string>(
@@ -77,27 +80,33 @@ namespace DoHConfigurator
                 StringComparer.OrdinalIgnoreCase);
 
             var selected = new List<DetectedBrowser>();
-            var policy = new List<DetectedBrowser>();
+
             foreach (DetectedBrowser browser in BrowserDetector.Detect())
             {
                 if (!browser.SupportsPolicy)
                     continue;
-                policy.Add(browser);
+
                 if (kinds.Contains(browser.Kind.ToString()))
                     selected.Add(browser);
             }
 
+            if(windows) selected.Clear();
             bool ok = false;
             string message;
             try
             {
-                if (!Elevation.IsAdministrator())
+                string summary=(action=="apply" || manual ? "Установить строгий DoH "+doh : "Восстановить прежние настройки")+
+                    "\n"+(windows ? "Windows IPv4 (один активный адаптер)" : string.Join(", ",kinds));
+                if(manual) summary+="\nВручную без теста. Возможна потеря DNS. "+(ip??"");
+                if(MessageBox.Show(summary,"Подтвердите изменения",MessageBoxButtons.OKCancel,MessageBoxIcon.Warning)!=DialogResult.OK)
+                    message="Изменения отменены.";
+                else if (!Elevation.IsAdministrator())
                 {
                     message = "Права администратора не получены.";
                 }
-                else if (string.Equals(action, "apply", StringComparison.OrdinalIgnoreCase))
+                else if (action=="apply" || manual)
                 {
-                    message = Apply(doh, windows, selected, policy, out ok);
+                    message = Apply(doh, windows, selected, manual, ip, out ok);
                 }
                 else if (string.Equals(action, "reset", StringComparison.OrdinalIgnoreCase))
                 {
@@ -116,6 +125,7 @@ namespace DoHConfigurator
 
             state = AppState.Load();
             state.PendingAction = null;
+            state.PendingIp=null;
             state.PendingDoh = null;
             state.PendingBrowsers = null;
             state.PendingWindows = null;
@@ -124,28 +134,14 @@ namespace DoHConfigurator
             state.Save();
         }
 
-        private static string Apply(string doh, bool windows, List<DetectedBrowser> selected, List<DetectedBrowser> policy, out bool ok)
+        private static string Apply(string doh, bool windows, List<DetectedBrowser> selected, bool manual,string ip,out bool ok)
         {
             ok = false;
             if (windows)
             {
-                string note = "";
-                if (policy.Count > 0)
-                {
-                    List<PolicyApplyResult> cleared = RegistryPolicyWriter.Reset(policy);
-                    note = "Политики браузеров сняты, чтобы не спорить с Windows. ";
-                    foreach (PolicyApplyResult result in cleared)
-                    {
-                        if (!result.Success)
-                        {
-                            note = "Не все политики браузеров удалось снять. ";
-                            break;
-                        }
-                    }
-                }
-                WindowsDnsResult windowsResult = WindowsDns.Apply(doh, null);
+                WindowsDnsResult windowsResult = WindowsDns.Apply(doh,ip,manual);
                 ok = windowsResult.Ok;
-                return note + windowsResult.Message;
+                return windowsResult.Message;
             }
 
             if (selected.Count == 0)
@@ -161,9 +157,9 @@ namespace DoHConfigurator
                     names.Add(result.BrowserName);
                 }
             }
-            if (names.Count == 0)
-                return "Не удалось записать политики браузеров.";
-            return "Применено: " + string.Join(", ", names.ToArray()) + ". Перезапустите браузеры.";
+            ok=names.Count==results.Count && names.Count>0;
+            foreach(var result in results) if(!result.Success) names.Add(result.BrowserName+" — "+result.Message);
+            return (ok?"Применено: ":"Результаты: ")+string.Join(", ",names)+". Перезапустите браузеры.";
         }
 
         private static string Reset(bool windows, List<DetectedBrowser> selected, out bool ok)
@@ -179,21 +175,22 @@ namespace DoHConfigurator
                     if (result.Success)
                         names.Add(result.BrowserName);
                 }
-                if (names.Count > 0)
+                if (names.Count == results.Count)
                 {
                     ok = true;
                     message = "Сброшено: " + string.Join(", ", names.ToArray()) + ".";
                 }
                 else
                 {
-                    message = "Не удалось сбросить политики браузеров.";
+                    message = "Ошибки восстановления: ";
+                    foreach(var result in results) if(!result.Success) message+=result.BrowserName+" — "+result.Message+" ";
                 }
             }
 
             if (windows)
             {
                 WindowsDnsResult restored = WindowsDns.Restore();
-                ok = restored.Ok || ok;
+                ok = restored.Ok && (selected.Count==0 || ok);
                 if (message.Length > 0)
                     message += " ";
                 message += restored.Message;

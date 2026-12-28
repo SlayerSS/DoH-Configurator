@@ -46,10 +46,12 @@ namespace DoHConfigurator
 
     internal sealed class AppState
     {
+        public string PendingIp { get; set; }
         public string PendingAction { get; set; }
         public string PendingDoh { get; set; }
         public string PendingBrowsers { get; set; }
         public string RelayDoh { get; set; }
+        public string Favorites { get; set; }
         public string Hosts { get; set; }
         public string HostsBackup { get; set; }
         public string TargetHosts { get; set; }
@@ -83,35 +85,32 @@ namespace DoHConfigurator
                 var serializer = new JavaScriptSerializer();
                 serializer.MaxJsonLength = int.MaxValue;
                 var data = serializer.Deserialize<AppState>(json);
-                return data ?? new AppState();
+                if(data==null) throw new InvalidDataException("state.json");
+                return data;
             }
-            catch
+            catch(Exception e)
             {
-                return new AppState();
+                throw new IOException("Не удалось прочитать настройки. Сохранён исходный файл "+FilePath,e);
             }
         }
 
         public void Save()
         {
+            Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
+            string tmp=FilePath+"."+Guid.NewGuid().ToString("N");
             try
             {
-                string dir = Path.GetDirectoryName(FilePath);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
-                    Directory.CreateDirectory(dir);
-
-                var serializer = new JavaScriptSerializer();
-                serializer.MaxJsonLength = int.MaxValue;
-                File.WriteAllText(FilePath, serializer.Serialize(this));
+                File.WriteAllText(tmp,new JavaScriptSerializer().Serialize(this));
+                if(File.Exists(FilePath)) File.Replace(tmp,FilePath,null);
+                else File.Move(tmp,FilePath);
             }
-            catch
-            {
-                // ignore persistence errors
-            }
+            finally { if(File.Exists(tmp)) File.Delete(tmp); }
         }
 
         public void ClearPending()
         {
             PendingAction = null;
+            PendingIp=null;
             PendingDoh = null;
             PendingBrowsers = null;
             PendingWindows = null;

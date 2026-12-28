@@ -23,6 +23,9 @@ namespace DoHConfigurator
         public int ElapsedMs { get; set; }
         public string ServerIp { get; set; }
         public int DohPort { get; set; }
+        public string DotResult;
+        public string Ipv6;
+        public int DohMs;
         public bool DotOpen { get; set; }
         public bool DohOpen { get; set; }
         public int DotMs { get; set; }
@@ -44,41 +47,12 @@ namespace DoHConfigurator
 
         private static HttpClient CreateClient()
         {
-            var client = new HttpClient();
+            var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect=false, UseCookies=false, UseProxy=false });
+            client.MaxResponseContentBufferSize=65535;
             client.Timeout = TimeSpan.FromSeconds(20);
-            client.DefaultRequestHeaders.UserAgent.ParseAdd("DoHConfigurator/1.0");
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("DoHConfigurator/2.0");
             client.DefaultRequestHeaders.Accept.ParseAdd("application/dns-message");
             return client;
-        }
-
-        public static async Task<string> LookupIspAsync(CancellationToken token)
-        {
-            try
-            {
-                using (var client = new HttpClient())
-                using (var timeout = new CancellationTokenSource(4000))
-                using (var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, token))
-                {
-                    client.Timeout = TimeSpan.FromSeconds(5);
-                    using (HttpResponseMessage response = await client.GetAsync("http://ip-api.com/line/?fields=isp", linked.Token).ConfigureAwait(false))
-                    {
-                        string body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-                        body = (body ?? "").Trim();
-                        if (body.Length > 0 && body.Length < 80)
-                            return body;
-                    }
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                token.ThrowIfCancellationRequested();
-            }
-            catch
-            {
-                // operator lookup is optional
-            }
-
-            return "не определён";
         }
 
         public static List<string> LoadSearchUrls()
@@ -108,7 +82,7 @@ namespace DoHConfigurator
             {
                 token.ThrowIfCancellationRequested();
                 Uri uri;
-                if (!Uri.TryCreate((dohUrl ?? "").Trim(), UriKind.Absolute, out uri) || string.IsNullOrEmpty(uri.Host))
+                if (!Wire.Endpoint(dohUrl) || !Uri.TryCreate((dohUrl ?? "").Trim(), UriKind.Absolute, out uri) || string.IsNullOrEmpty(uri.Host))
                 {
                     result.Detail = "Некорректный URL DoH";
                     result.Layer1 = "Слой 1: Не удалось преобразовать хост в IP";
@@ -117,14 +91,20 @@ namespace DoHConfigurator
 
                 result.DohPort = uri.IsDefaultPort ? 443 : uri.Port;
 
+                domain=new System.Globalization.IdnMapping().GetAscii(domain.TrimEnd('.'));
+                if (Uri.CheckHostName(domain)!=UriHostNameType.Dns) throw new ArgumentException("Некорректный домен");
                 IPAddress[] addresses;
                 try
                 {
-                    addresses = await Task.Run(() => Dns.GetHostAddresses(uri.Host)).ConfigureAwait(false);
+                    var lookup = Dns.GetHostAddressesAsync(uri.DnsSafeHost);
+                    if (await Task.WhenAny(lookup,Task.Delay(timeoutMs,token)).ConfigureAwait(false)!=lookup)
+                        throw new TimeoutException();
+                    addresses = await lookup.ConfigureAwait(false);
                 }
                 catch
                 {
-                    result.Detail = "Хост не найден";
+                    token.ThrowIfCancellationRequested();
+                    result.Detail = "Хост не найден или таймаут";
                     result.Layer1 = "Слой 1: Не удалось преобразовать хост в IP";
                     return Finish(result, started);
                 }
@@ -142,7 +122,8 @@ namespace DoHConfigurator
                     serverIp = addresses[0];
                 if (serverIp == null)
                 {
-                    result.Detail = "Хост не найден";
+                    token.ThrowIfCancellationRequested();
+                    result.Detail = "Хост не найден или таймаут";
                     result.Layer1 = "Слой 1: Не удалось преобразовать хост в IP";
                     return Finish(result, started);
                 }
@@ -156,40 +137,34 @@ namespace DoHConfigurator
                 result.DohOpen = dohProbe.Result.Open;
                 result.DotMs = dotProbe.Result.Ms;
 
-                if (!result.DotOpen && !result.DohOpen)
-                {
-                    result.Detail = "Невалидный / порты 853 и " + result.DohPort + " закрыты";
-                    result.Layer1 = "Узел не отвечает ни на порт 853 (DoT), ни на " + result.DohPort + " (DoH).";
-                    return Finish(result, started);
-                }
-
                 if (result.DotOpen && result.DohOpen)
                     result.Layer1 = "Оба порта открыты";
                 else if (result.DohOpen)
                     result.Layer1 = "Открыт только DoH (порт 853 закрыт)";
                 else
-                    result.Layer1 = "Открыт только DoT (порт " + result.DohPort + " закрыт)";
+                    result.Layer1 = "Предварительный TCP-тест DoH не прошёл";
 
-                DnsAnswer doh = null;
-                if (result.DohOpen)
-                    doh = await QueryDohAsync(uri, domain, timeoutMs, token).ConfigureAwait(false);
-
-                DnsAnswer dot = null;
-                if (result.DotOpen)
+                var clock=System.Diagnostics.Stopwatch.StartNew();
+                var dotTask=result.DotOpen ? QueryDotAsync(uri.DnsSafeHost,domain,timeoutMs,token) : null;
+                var v6Task=QueryDohAsync(uri,domain,timeoutMs,token,28);
+                DnsAnswer chosen=await QueryDohAsync(uri,domain,timeoutMs,token).ConfigureAwait(false);
+                result.DohMs=(int)clock.ElapsedMilliseconds;
+                var v6=await v6Task.ConfigureAwait(false);
+                result.Ipv6=v6.Ips!=null && v6.Ips.Count>0 ? string.Join(", ",v6.Ips) : v6.Error;
+                if((chosen.Ips==null || !chosen.Ips.Exists(Wire.Public)) && v6.Ips!=null && v6.Ips.Exists(Wire.Public)) chosen=v6;
+                if(dotTask!=null)
                 {
-                    var dotStarted = DateTime.UtcNow;
-                    dot = await QueryDotAsync(uri.Host, domain, timeoutMs, token).ConfigureAwait(false);
-                    result.DotMs = (int)(DateTime.UtcNow - dotStarted).TotalMilliseconds;
+                    var dot=await dotTask.ConfigureAwait(false);
+                    result.DotResult=dot.Ips!=null && dot.Ips.Count>0 ? string.Join(", ",dot.Ips) : dot.Error;
                 }
-
-                DnsAnswer chosen = Prefer(doh, dot);
+                token.ThrowIfCancellationRequested();
                 if (chosen == null || chosen.Ips == null || chosen.Ips.Count == 0)
                 {
                     result.Layer2 = chosen != null && !string.IsNullOrEmpty(chosen.Error)
                         ? chosen.Error
                         : "Слой 2: Нет резолва";
                     result.Detail = result.Layer2;
-                    result.DnsOk = chosen != null && chosen.Reached;
+                    result.DnsOk = false;
                     return Finish(result, started);
                 }
 
@@ -199,7 +174,7 @@ namespace DoHConfigurator
                 string probeIp = null;
                 foreach (string ip in chosen.Ips)
                 {
-                    if (!IsSinkhole(ip))
+                    if (Wire.Public(ip))
                     {
                         sinkhole = false;
                         if (probeIp == null)
@@ -209,8 +184,8 @@ namespace DoHConfigurator
 
                 if (sinkhole)
                 {
-                    result.Layer2 = "Слой 2: Подмена";
-                    result.Detail = "DNS живой, обход не работает";
+                    result.Layer2 = "Непубличный IP";
+                    result.Detail = "Нет публичного адреса";
                     return Finish(result, started);
                 }
 
@@ -228,12 +203,9 @@ namespace DoHConfigurator
 
                 if (tls.Bypass)
                 {
-                    result.Region = await ReadProxyRegionAsync(probeIp, domain, token).ConfigureAwait(false);
                     result.BypassWorks = true;
-                    result.Layer4 = "Слой 4: Прокси";
-                    result.Detail = string.IsNullOrEmpty(result.Region)
-                        ? "обход работает"
-                        : "обход работает · " + result.Region;
+                    result.Layer4 = tls.HttpStatus;
+                    result.Detail = "DoH + HTTPS 2xx";
                 }
                 else if (!string.IsNullOrEmpty(tls.Layer4) && tls.Layer4.IndexOf("Google заблокировал", StringComparison.Ordinal) >= 0)
                 {
@@ -247,7 +219,7 @@ namespace DoHConfigurator
                 }
                 else
                 {
-                    result.Layer4 = result.Layer3;
+                    result.Layer4 = tls.Fail ?? result.Layer3;
                     result.Detail = "адрес выдан, но HTTPS до сервиса не открылся";
                 }
 
@@ -284,7 +256,7 @@ namespace DoHConfigurator
         {
             public List<string> Ips;
             public string Error;
-            public bool Reached;
+
         }
 
         private sealed class TlsProbe
@@ -298,50 +270,12 @@ namespace DoHConfigurator
             public string Layer4;
         }
 
-        private static DnsAnswer Prefer(DnsAnswer doh, DnsAnswer dot)
-        {
-            if (HasReal(doh))
-                return doh;
-            if (HasReal(dot))
-                return dot;
-            if (doh != null && doh.Ips != null && doh.Ips.Count > 0)
-                return doh;
-            if (dot != null && dot.Ips != null && dot.Ips.Count > 0)
-                return dot;
-            if (doh != null && !string.IsNullOrEmpty(doh.Error))
-                return doh;
-            return dot ?? doh;
-        }
-
-        private static bool HasReal(DnsAnswer answer)
-        {
-            if (answer == null || answer.Ips == null)
-                return false;
-            foreach (string ip in answer.Ips)
-            {
-                if (!IsSinkhole(ip))
-                    return true;
-            }
-            return false;
-        }
-
         private static BypassCheckResult Finish(BypassCheckResult result, DateTime started)
         {
             result.ElapsedMs = (int)(DateTime.UtcNow - started).TotalMilliseconds;
             if (string.IsNullOrEmpty(result.Detail))
                 result.Detail = "Нет ответа";
             return result;
-        }
-
-        private static bool IsSinkhole(string ip)
-        {
-            if (string.IsNullOrEmpty(ip))
-                return true;
-            if (ip == "0.0.0.0" || ip == "127.0.0.1" || ip == "255.255.255.255")
-                return true;
-            if (ip.StartsWith("127.", StringComparison.Ordinal))
-                return true;
-            return false;
         }
 
         private static async Task<PortProbe> TcpOpenTimed(string host, int port, int timeoutMs, CancellationToken token)
@@ -385,12 +319,12 @@ namespace DoHConfigurator
             }
         }
 
-        private static async Task<DnsAnswer> QueryDohAsync(Uri doh, string domain, int timeoutMs, CancellationToken token)
+        private static async Task<DnsAnswer> QueryDohAsync(Uri doh, string domain, int timeoutMs, CancellationToken token,byte type=1)
         {
             var answer = new DnsAnswer();
             try
             {
-                byte[] query = BuildQuery(domain);
+                byte[] query = BuildQuery(domain,type);
                 string dnsParam = ToBase64Url(query);
                 string url = doh.AbsoluteUri;
                 if (url.IndexOf('?') >= 0)
@@ -413,14 +347,14 @@ namespace DoHConfigurator
                         }
 
                         byte[] body = await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
-                        if (!response.IsSuccessStatusCode)
+                        if (code != 200 || response.Content.Headers.ContentType == null || !string.Equals(response.Content.Headers.ContentType.MediaType,"application/dns-message",StringComparison.OrdinalIgnoreCase))
                         {
-                            answer.Error = "Ошибка DoH HTTP " + code;
+                            answer.Error = "Статус или Content-Type DoH, HTTP " + code;
                             return answer;
                         }
 
-                        answer.Reached = true;
-                        answer.Ips = ReadAddresses(body);
+                        
+                        answer.Ips = Wire.Parse(body,query);
                         if (answer.Ips.Count == 0)
                             answer.Error = "Слой 2: Нет резолва";
                         return answer;
@@ -445,6 +379,8 @@ namespace DoHConfigurator
         {
             var answer = new DnsAnswer();
             TcpClient tcp = new TcpClient();
+            using (var deadline = new CancellationTokenSource(timeoutMs))
+            using (deadline.Token.Register(tcp.Close))
             using (token.Register(delegate { try { tcp.Close(); } catch { } }))
             try
             {
@@ -456,7 +392,7 @@ namespace DoHConfigurator
                     return answer;
                 }
 
-                using (var ssl = new SslStream(tcp.GetStream(), false, (sender, cert, chain, errors) => true))
+                using (var ssl = new SslStream(tcp.GetStream(), false))
                 {
                     await ssl.AuthenticateAsClientAsync(host).ConfigureAwait(false);
                     byte[] query = BuildQuery(domain);
@@ -487,8 +423,8 @@ namespace DoHConfigurator
                         return answer;
                     }
 
-                    answer.Reached = true;
-                    answer.Ips = ReadAddresses(body);
+                    
+                    answer.Ips = Wire.Parse(body,query);
                     if (answer.Ips.Count == 0)
                         answer.Error = "Слой 2: Нет резолва";
                     return answer;
@@ -513,7 +449,9 @@ namespace DoHConfigurator
         private static async Task<TlsProbe> ProbeHttpsAsync(string ip, string host, int timeoutMs, CancellationToken token)
         {
             var probe = new TlsProbe();
-            TcpClient tcp = new TcpClient();
+            TcpClient tcp = new TcpClient(IPAddress.Parse(ip).AddressFamily);
+            using (var deadline = new CancellationTokenSource(timeoutMs))
+            using (deadline.Token.Register(tcp.Close))
             using (token.Register(delegate { try { tcp.Close(); } catch { } }))
             try
             {
@@ -521,11 +459,11 @@ namespace DoHConfigurator
                 Task connect = tcp.ConnectAsync(ip, 443);
                 if (!await WaitSocket(tcp, connect, timeoutMs, token).ConfigureAwait(false))
                 {
-                    probe.Fail = "Слой 3: ТСПУ (DROP)";
+                    probe.Fail = "Нет ответа HTTPS";
                     return probe;
                 }
 
-                using (var ssl = new SslStream(tcp.GetStream(), false, (sender, cert, chain, errors) => true))
+                using (var ssl = new SslStream(tcp.GetStream(), false))
                 {
                     await ssl.AuthenticateAsClientAsync(host).ConfigureAwait(false);
                     probe.Protocol = FormatProtocol(ssl.SslProtocol);
@@ -538,15 +476,22 @@ namespace DoHConfigurator
                     byte[] bytes = Encoding.ASCII.GetBytes(request);
                     await ssl.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
 
-                    var buffer = new byte[4096];
-                    int read = await ReadSomeAsync(ssl, buffer, timeoutMs).ConfigureAwait(false);
-                    if (read <= 0)
+                    var buffer = new byte[16384];
+                    int count=0;
+                    string head="";
+                    while(count<buffer.Length)
                     {
-                        probe.Layer4 = "Слой 4: HTTP без ответа";
+                        int read=await ReadSomeAsync(ssl,buffer,timeoutMs,count,buffer.Length-count).ConfigureAwait(false);
+                        if(read<=0) break;
+                        count+=read;
+                        head=Encoding.UTF8.GetString(buffer,0,count);
+                        if(head.Contains("\r\n\r\n")) break;
+                    }
+                    if(!head.Contains("\r\n\r\n"))
+                    {
+                        probe.Layer4="Неполный заголовок HTTP";
                         return probe;
                     }
-
-                    string head = Encoding.ASCII.GetString(buffer, 0, read);
                     string status = head;
                     int line = head.IndexOf('\r');
                     if (line > 0)
@@ -564,7 +509,7 @@ namespace DoHConfigurator
                         probe.Layer4 = "Слой 4: РКН" + (code > 0 ? " (HTTP " + code + ")" : "");
                         return probe;
                     }
-                    if (low.Contains("cloudflare") || low.Contains("cf-browser") || low.Contains("attention required"))
+                    if (low.Contains("cf-browser") || low.Contains("attention required"))
                     {
                         probe.Layer4 = "Слой 4: Cloudflare" + (code > 0 ? " (HTTP " + code + ")" : "");
                         return probe;
@@ -579,7 +524,7 @@ namespace DoHConfigurator
                         probe.Layer4 = "Слой 4: Google заблокировал IP (подозрительный трафик)";
                         return probe;
                     }
-                    if (code >= 200 && code < 400)
+                    if (HttpOk(probe.HttpStatus))
                     {
                         probe.Bypass = true;
                         return probe;
@@ -605,44 +550,9 @@ namespace DoHConfigurator
             }
         }
 
-        private static async Task<string> ReadProxyRegionAsync(string ip, string host, CancellationToken token)
+        internal static bool HttpOk(string status)
         {
-            TcpClient tcp = new TcpClient();
-            using (var limit = new CancellationTokenSource(4000))
-            using (var linked = CancellationTokenSource.CreateLinkedTokenSource(limit.Token, token))
-            using (linked.Token.Register(delegate { try { tcp.Close(); } catch { } }))
-            try
-            {
-                Task connect = tcp.ConnectAsync(ip, 443);
-                if (!await WaitSocket(tcp, connect, 4000, linked.Token).ConfigureAwait(false))
-                    return "";
-
-                using (var ssl = new SslStream(tcp.GetStream(), false, (sender, cert, chain, errors) => true))
-                {
-                    await ssl.AuthenticateAsClientAsync(host).ConfigureAwait(false);
-                    string request = "GET /cdn-cgi/trace HTTP/1.1\r\nHost: " + host + "\r\nUser-Agent: DoHConfigurator/1.0\r\nConnection: close\r\n\r\n";
-                    byte[] bytes = Encoding.ASCII.GetBytes(request);
-                    await ssl.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
-                    var buffer = new byte[2048];
-                    int read = await ReadSomeAsync(ssl, buffer, 4000).ConfigureAwait(false);
-                    if (read <= 0)
-                        return "";
-                    return ParseLoc(Encoding.ASCII.GetString(buffer, 0, read));
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                token.ThrowIfCancellationRequested();
-                return "";
-            }
-            catch
-            {
-                return "";
-            }
-            finally
-            {
-                tcp.Close();
-            }
+            return System.Text.RegularExpressions.Regex.IsMatch(status,@"^HTTP/1\.[01] 2[0-9]{2}( |$)");
         }
 
         private static bool IsGoogleSorry(string head)
@@ -656,37 +566,14 @@ namespace DoHConfigurator
                 || head.Contains("our systems have detected");
         }
 
-        private static string ParseLoc(string text)
-        {
-            if (string.IsNullOrEmpty(text))
-                return "";
-            string colo = "";
-            string[] lines = text.Split(new[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries);
-            foreach (string raw in lines)
-            {
-                string line = raw.Trim();
-                if (line.StartsWith("loc=", StringComparison.OrdinalIgnoreCase))
-                {
-                    string loc = line.Substring(4).Trim();
-                    if (loc.Length >= 2 && loc.Length <= 8)
-                        return loc.ToUpperInvariant();
-                }
-                if (line.StartsWith("colo=", StringComparison.OrdinalIgnoreCase) && colo.Length == 0)
-                    colo = line.Substring(5).Trim();
-            }
-            if (colo.Length >= 2 && colo.Length <= 8)
-                return colo.ToUpperInvariant();
-            return "";
-        }
-
         private static string ClassifyTls(Exception ex)
         {
             string text = ex.ToString().ToLowerInvariant();
             if (text.Contains("reset") || text.Contains("forcibly") || text.Contains("разор"))
-                return "Слой 3: ТСПУ (RST)";
+                return "Соединение сброшено";
             if (ex is TimeoutException || text.Contains("timed out") || text.Contains("таймаут"))
-                return "Слой 3: ТСПУ (DROP)";
-            return "Слой 3: TLS сбой";
+                return "Нет ответа HTTPS";
+            return ex is AuthenticationException ? "Ошибка TLS / сертификата" : "Сбой HTTPS";
         }
 
         private static string ShortError(Exception ex)
@@ -764,8 +651,10 @@ namespace DoHConfigurator
             return await read.ConfigureAwait(false);
         }
 
-        private static byte[] BuildQuery(string domain)
+        internal static byte[] BuildQuery(string domain,byte type=1)
         {
+            if(Uri.CheckHostName(domain)!=UriHostNameType.Dns || domain.Length>253) throw new ArgumentException("Некорректный домен");
+            domain=new System.Globalization.IdnMapping().GetAscii(domain.TrimEnd('.'));
             var body = new List<byte>();
             foreach (string label in domain.Split('.'))
             {
@@ -774,10 +663,10 @@ namespace DoHConfigurator
                 body.AddRange(raw);
             }
             body.Add(0);
-            body.AddRange(new byte[] { 0, 1, 0, 1 });
+            body.AddRange(new byte[] { 0, type, 0, 1 });
 
             var packet = new List<byte>();
-            packet.AddRange(new byte[] { 0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 });
+            packet.AddRange(new byte[] { 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 });
             packet.AddRange(body);
             return packet.ToArray();
         }
@@ -787,51 +676,5 @@ namespace DoHConfigurator
             return Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');
         }
 
-        private static List<string> ReadAddresses(byte[] msg)
-        {
-            var ips = new List<string>();
-            if (msg == null || msg.Length < 12)
-                return ips;
-
-            int qd = (msg[4] << 8) | msg[5];
-            int an = (msg[6] << 8) | msg[7];
-            int i = 12;
-
-            for (int q = 0; q < qd && i < msg.Length; q++)
-            {
-                i = SkipName(msg, i);
-                i += 4;
-            }
-
-            for (int a = 0; a < an && i + 10 <= msg.Length; a++)
-            {
-                i = SkipName(msg, i);
-                if (i + 10 > msg.Length)
-                    break;
-
-                int type = (msg[i] << 8) | msg[i + 1];
-                int rdlen = (msg[i + 8] << 8) | msg[i + 9];
-                i += 10;
-                if (type == 1 && rdlen == 4 && i + 4 <= msg.Length)
-                    ips.Add(new IPAddress(new byte[] { msg[i], msg[i + 1], msg[i + 2], msg[i + 3] }).ToString());
-                i += rdlen;
-            }
-
-            return ips;
-        }
-
-        private static int SkipName(byte[] msg, int i)
-        {
-            while (i < msg.Length)
-            {
-                byte len = msg[i];
-                if (len == 0)
-                    return i + 1;
-                if ((len & 0xC0) == 0xC0)
-                    return i + 2;
-                i += 1 + len;
-            }
-            return i;
-        }
     }
 }

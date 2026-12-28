@@ -1,0 +1,29 @@
+name: Windows RC checks
+on: [workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+      - run: msbuild DoHConfigurator.csproj /t:Rebuild /p:Configuration=Release /p:UiSmoke=true
+      - run: ./bin/Release/UiSmoke.exe
+      - run: msbuild DoHConfigurator.csproj /t:Rebuild /p:Configuration=Release
+      - run: dotnet run --project tests
+      - run: ./tests/Network.Tests.ps1
+        shell: powershell
+      - name: Open the desktop window without changing DNS
+        shell: powershell
+        run: |
+          $p=Start-Process ./bin/Release/DoHConfigurator.exe -PassThru
+          try {
+            Start-Sleep 5
+            $p.Refresh()
+            if ($p.HasExited -or !$p.Responding -or $p.MainWindowTitle -notlike '*2.0 RC4*') { throw 'Window check failed' }
+          } finally { if (!$p.HasExited) { $p.Kill() } }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DoHConfigurator
+          path: bin/Release/DoHConfigurator.exe

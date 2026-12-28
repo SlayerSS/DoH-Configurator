@@ -223,7 +223,7 @@ namespace DoHConfigurator
             return "https://" + host + "/dns-query";
         }
 
-        public const string DnsOverHttpsMode = "automatic";
+        public const string DnsOverHttpsMode = "secure";
 
         public static string DescribeUrl(string url)
         {
